@@ -1,6 +1,7 @@
 import asyncio
 import importlib.util
 import sys
+import time
 import types
 import unittest
 from pathlib import Path
@@ -62,6 +63,38 @@ class MarketTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(api.tokens["refreshToken"], "rotated")
 
+    async def test_restart_reuses_unexpired_session(self) -> None:
+        api = self.make_api()
+        saved = dict(api.tokens, expires_at=time.time() + 600)
+        api.store.async_load = AsyncMock(return_value=saved)
+        api.entry = MagicMock()
+        api.entry.data = {}
+        self.assertEqual(await api.get_userId(), "user")
+        api._request = AsyncMock(return_value={"ok": True})
+        await api.exec_cmd("/read", {}, "GET")
+        api._request.assert_awaited_once_with("/read", {}, "GET", "old")
+
+    async def test_expired_and_legacy_sessions_refresh(self) -> None:
+        for deadline in (None, time.time() - 60):
+            with self.subTest(deadline=deadline):
+                api = self.make_api()
+                saved = dict(api.tokens)
+                if deadline is not None:
+                    saved["expires_at"] = deadline
+                api.store.async_load = AsyncMock(return_value=saved)
+                api.entry = MagicMock()
+                api.entry.data = {}
+                await api.get_userId()
+                api._request = AsyncMock(side_effect=[
+                    {"sessionToken": "new", "refreshToken": "rotated"},
+                    {"ok": True},
+                ])
+                await api.exec_cmd("/read", {}, "GET")
+                self.assertEqual(api._request.await_args_list[0].args[0], "/refresh")
+                persisted = api.store.async_save.await_args.args[0]
+                self.assertEqual(persisted["refreshToken"], "rotated")
+                self.assertGreater(persisted["expires_at"], time.time())
+
     async def test_rejected_refresh_starts_reauth(self) -> None:
         api = self.make_api()
         api.entry = MagicMock()
@@ -85,7 +118,8 @@ class MarketTests(unittest.IsolatedAsyncioTestCase):
             return_value={"userId": "u", "sessionToken": "s", "refreshToken": "r"}
         )
         tokens = await api.login("login", "secret")
-        self.assertEqual(set(tokens), {"userId", "sessionToken", "refreshToken"})
+        self.assertEqual(set(tokens), {"userId", "sessionToken", "refreshToken", "expires_at"})
+        self.assertGreater(tokens["expires_at"], time.time())
         self.assertNotIn("secret", str(api.data))
         self.assertEqual(api._request.call_args.args[1]["passwordHash"], "secret")
         self.assertEqual(

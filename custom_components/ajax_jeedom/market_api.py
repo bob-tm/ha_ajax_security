@@ -29,7 +29,21 @@ class MarketApi:
         )
         self.lock = asyncio.Lock()
         self.expires = 0
+        self._restore_expiry()
         self.last_exec_error = ""
+
+    def _restore_expiry(self):
+        """Convert the persisted wall-clock deadline to a process-local timer."""
+        expires_at = self.tokens.get("expires_at", 0)
+        if not isinstance(expires_at, (int, float)):
+            expires_at = 0
+        remaining = max(0, min(14 * 60, expires_at - time.time()))
+        self.expires = time.monotonic() + remaining
+
+    def _renew_expiry(self):
+        """Persist a deadline that remains meaningful after a restart."""
+        self.tokens["expires_at"] = time.time() + 14 * 60
+        self.expires = time.monotonic() + 14 * 60
 
     async def _request(self, path, data, method, token=None):
         params = {"path": path}
@@ -174,7 +188,7 @@ class MarketApi:
         self.tokens = {
             key: result[key] for key in ("userId", "sessionToken", "refreshToken")
         }
-        self.expires = time.monotonic() + 14 * 60
+        self._renew_expiry()
         return self.tokens
 
     @staticmethod
@@ -197,6 +211,7 @@ class MarketApi:
                 self.tokens = saved
             elif self.tokens:
                 await self.store.async_save(self.tokens)
+            self._restore_expiry()
             if "ajax_session" in self.entry.data:
                 entry_data = dict(self.entry.data)
                 entry_data.pop("ajax_session")
@@ -225,9 +240,9 @@ class MarketApi:
                     self.tokens.update(
                         {key: result[key] for key in ("sessionToken", "refreshToken")}
                     )
+                    self._renew_expiry()
                     if self.store:
                         await self.store.async_save(self.tokens)
-                    self.expires = time.monotonic() + 14 * 60
                 return await self._request(
                     path, data, call_method, self.tokens["sessionToken"]
                 )
